@@ -1,14 +1,54 @@
 # gyldan-validator
 
-C++23 schema validation for GyldanDB. The current deliverable is the
-[draft validator spec](dev-docs/VALIDATOR_SYNTAX.md), targeting alpha on
-`main`.
+C++23 and Python schema validation for GyldanDB. See the
+[validator spec](dev-docs/VALIDATOR_SYNTAX.md) for the rule language and
+JSON format. The target is alpha on `main`.
 
-This library will own the rule tree, its JSON codec, and evaluation.
-Core will expose rules in property definitions. Engine will resolve field
-references during schema installation and supply pending field values
-during evaluation. The library will accept those values through its
-evaluation interface and stay independent of Core, Engine, and Shared.
+The standalone library owns the rule tree, JSON codec, and evaluation.
+Callers resolve property names to UUIDs at installation and supply values
+from a consistent pending view at evaluation. Engine integrates value-only
+rules through ordinary Core property metadata. Its source build embeds
+the validator as a static library. The standalone package defaults to
+a shared library for C++ and Python consumers.
 
-The Core Python test provider can implement the same rule semantics in
-Python. Both evaluators will use the same conformance cases.
+## Build and test
+
+```console
+cmake --workflow --preset debug
+cmake --workflow --preset release
+```
+
+CMake builds `gyldan::validator`. The installed package is
+`gyldan-validator`. CMake fetches pinned RE2, utf8proc and nlohmann/json
+sources when it configures. The two evaluators run the same JSON conformance
+cases. Tests also configure, build and run a separate installed C++ consumer.
+On Linux and macOS the `sanitize` workflow runs the C++ conformance suite
+with AddressSanitizer and UndefinedBehaviorSanitizer. Debug and Release
+include the Python and installed-consumer tests.
+
+```cpp
+#include <gyldan/validator/validator.h>
+
+namespace v = gyldan::validator;
+
+auto rule = v::Rule::compare(v::Comparison::ge, v::Self{},
+                             v::Value{std::int64_t{0}});
+rule.check_types(v::Domain::number);
+const auto outcome = rule.evaluate(v::Value{std::int64_t{8}});
+```
+
+## Python
+
+`python -m pip install .` builds and installs the `gyldan_validator`
+package. It evaluates the rule tree in Python with a shared native library
+for the pinned regex and Unicode primitives.
+
+```python
+from gyldan_validator import Domain, MISSING, field, value
+
+start_id = "fb7a6a85-d03f-4535-a069-1ddcf13786f5"
+rule = (value >= field("start")).bind({"start": start_id}.get)
+rule.check_types(Domain.NUMBER, {start_id: Domain.INTEGER}.get)
+outcome = rule.evaluate(8, lambda uuid: {start_id: 5}.get(uuid, MISSING))
+stored_json = rule.to_json()
+```

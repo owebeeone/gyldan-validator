@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+if(@GYLDAN_VALIDATOR_STATIC@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(Threads)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/gyldan-validator-targets.cmake")
+check_required_components(gyldan-validator)

@@ -14,7 +14,7 @@ and the Python test provider evaluate it in their own languages.
 
 ```python
 from gyldan_core import PropertyType
-from gyldan_core.validation import field, value
+from gyldan_validator import field, value
 
 name_rule = value.is_identifier() & value.not_in(["reserved", "internal"])
 code_rule = value.matches_regex(r"[A-Z]{3}-[0-9]{4}")
@@ -27,7 +27,8 @@ concept.define_property(
 )
 ```
 
-The proposed `gyldan_core.validation` module exports these builders.
+The `gyldan_validator` package exports these builders. The
+`define_property` call illustrates future Core Python integration.
 
 | Python expression | Rule tree |
 | --- | --- |
@@ -39,9 +40,13 @@ The proposed `gyldan_core.validation` module exports these builders.
 
 The left side of a comparison is an operand. Use `literal(5)` when a
 literal needs to be on the left. The right side may be an operand or a
-literal accepted by the Core Python value conversion. Preserve its
-type, including the distinction between booleans and numbers. A wrapped
-explicit null is a value. The absence of a validator is expressed by
+literal. Python uses `str`, `bool`, `int`, `float`, `BigInteger`,
+`Reference` and `None`. Booleans and numbers remain distinct. An
+`int` outside the signed 64-bit range becomes a BigInt. Use
+`BigInteger` explicitly to keep a small integer in the BigInt kind.
+Inside a rule, `None` denotes explicit model null. Supply `MISSING`
+from the field callback for a field with no value. The absence of a
+validator is expressed by
 `validator=None`.
 
 Parenthesize comparisons when composing them, as in
@@ -64,6 +69,11 @@ rule. Persist the installed tree as UTF-8 JSON with the property definition
 and carry the same JSON tree in logical schema journal records. Replay
 binds explicit fields by their stored property-definition UUIDs. Each
 provider may cache a compiled form.
+
+Standalone Python callers bind the named operands with
+`rule.bind(resolve_name)`. Native callers construct field operands with
+an already-resolved UUID. Check all operands with `check_types` at
+installation and use `fields` to enumerate cross-field dependencies.
 
 [Existing Python Query composition](../../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md)
 
@@ -149,8 +159,13 @@ true top-level result passes. Reject NaN literals at schema installation.
 Use one documented regex dialect in both providers. The proposed first
 dialect is RE2 syntax in UTF-8 mode, using full-match semantics,
 case-sensitive by default, with the byte matcher `\C` excluded. A
-provider must evaluate the same pattern language with bounded resource use.
-Specify common compilation limits and error reasons before shipping.
+provider evaluates the same pattern language with bounded resource use.
+The standalone implementations use RE2 2022-06-01. The validator accepts
+at most 4,096 UTF-8 bytes per pattern and gives its RE2 instance a 2 MiB
+memory budget. A rule tree accepts at most 64 regex leaves, 64 rule levels,
+4,096 rule nodes, and 1 MiB of UTF-8 JSON. A membership leaf accepts at
+most 4,096 choices. Format failures and resource limit failures have
+distinct error codes.
 [Query comparison requirements](../../gyldan-query/dev-docs/REQUIREMENTS.md)
 [RE2 syntax](https://github.com/google/re2/wiki/Syntax)
 
@@ -165,6 +180,11 @@ continue characters. Permit soft keywords. Require the spelling to already
 be in NFKC so a stored name has the same spelling Python uses for lookup.
 Reject empty names, NULs, hard keywords and text outside that profile.
 Use the same pinned tables and fixtures in both providers.
+
+Native identification uses the checked-in XID ranges from Unicode 15.1
+and utf8proc 2.9.0 for normalization. Python evaluates this profile with
+its own Unicode database when that database is version 15.1.0 and uses
+the native primitive on other runtimes.
 
 This is a schema rule for names. Other string properties can store NUL
 unless their own validators forbid it. This alpha change carries no

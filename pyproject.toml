@@ -1,0 +1,18 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "gyldan-validator"
+version = "0.1.0"
+description = "Schema validation expressions and evaluation for GyldanDB"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[tool.scikit-build]
+wheel.packages = ["python/gyldan_validator"]
+cmake.args = [
+    "-DGYLDAN_VALIDATOR_BUILD_TESTS=OFF",
+    "-DGYLDAN_VALIDATOR_INSTALL=OFF",
+    "-DGYLDAN_VALIDATOR_PYTHON_PACKAGE=ON",
+]
