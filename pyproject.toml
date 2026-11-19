@@ -1,10 +1,12 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = ["scikit-build-core>=0.11"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "gyldan-validator"
 version = "0.1.0"
+license = "GPL-3.0-only AND BSD-3-Clause AND MIT AND Unicode-3.0"
+license-files = ["LICENSE", "COPYRIGHT", "licenses/unicode.txt"]
 description = "Schema validation expressions and evaluation for GyldanDB"
 readme = "README.md"
 requires-python = ">=3.9"
