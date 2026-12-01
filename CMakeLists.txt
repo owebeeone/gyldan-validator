@@ -21,7 +21,6 @@ function(validator_dependencies)
     set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
     set(RE2_BUILD_TESTING OFF)
     set(UTF8PROC_INSTALL OFF)
-    set(JSON_Install OFF)
     FetchContent_Declare(re2
         URL https://codeload.github.com/google/re2/tar.gz/refs/tags/2022-06-01
         URL_HASH SHA256=f89c61410a072e5cbcf8c27e3a778da7d6fd2f2b5b1445cd4f4508bee946ab0f
@@ -29,10 +28,7 @@ function(validator_dependencies)
     FetchContent_Declare(utf8proc
         URL https://codeload.github.com/JuliaStrings/utf8proc/tar.gz/refs/tags/v2.9.0
         URL_HASH SHA256=18c1626e9fc5a2e192311e36b3010bfc698078f692888940f1fa150547abb0c1)
-    FetchContent_Declare(nlohmann_json
-        URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.12.0
-        URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187)
-    FetchContent_MakeAvailable(re2 utf8proc nlohmann_json)
+    FetchContent_MakeAvailable(re2 utf8proc)
     add_subdirectory("${re2_SOURCE_DIR}" "${re2_BINARY_DIR}" EXCLUDE_FROM_ALL)
 
     if(GYLDAN_VALIDATOR_PYTHON_PACKAGE)
@@ -43,11 +39,34 @@ function(validator_dependencies)
     if(DEFINED license_dir)
         install(FILES "${re2_SOURCE_DIR}/LICENSE" DESTINATION "${license_dir}" RENAME re2.txt)
         install(FILES "${utf8proc_SOURCE_DIR}/LICENSE.md" DESTINATION "${license_dir}" RENAME utf8proc.txt)
-        install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION "${license_dir}" RENAME nlohmann-json.txt)
         install(FILES "${PROJECT_SOURCE_DIR}/licenses/unicode.txt" DESTINATION "${license_dir}")
     endif()
 endfunction()
 validator_dependencies()
+
+function(validator_json_dependency)
+    if(TARGET gyldan::json)
+        return()
+    endif()
+    if(NOT GYLDAN_DEPENDENCY_ROOT)
+        get_filename_component(GYLDAN_DEPENDENCY_ROOT "${PROJECT_SOURCE_DIR}/.." ABSOLUTE)
+    endif()
+    if(EXISTS "${GYLDAN_DEPENDENCY_ROOT}/gyldan-json/CMakeLists.txt")
+        set(GYLDAN_JSON_BUILD_TESTS OFF)
+        set(GYLDAN_JSON_INSTALL OFF)
+        add_subdirectory("${GYLDAN_DEPENDENCY_ROOT}/gyldan-json" "${PROJECT_BINARY_DIR}/json")
+    else()
+        find_package(gyldan-json CONFIG REQUIRED)
+    endif()
+endfunction()
+
+set(validator_sources src/primitives.cpp)
+if(NOT GYLDAN_VALIDATOR_PYTHON_PACKAGE OR GYLDAN_VALIDATOR_INSTALL OR GYLDAN_VALIDATOR_BUILD_TESTS)
+    # The Python evaluator loads only the regex and Unicode primitives.
+    validator_json_dependency()
+    list(APPEND validator_sources src/validator.cpp)
+    set(validator_json "$<BUILD_INTERFACE:gyldan::json>")
+endif()
 
 if(GYLDAN_VALIDATOR_STATIC)
     if(GYLDAN_VALIDATOR_BUILD_TESTS OR GYLDAN_VALIDATOR_PYTHON_PACKAGE)
@@ -56,20 +75,20 @@ if(GYLDAN_VALIDATOR_STATIC)
     # Archive the private native dependency objects together with Validator.
     # Installed Engine consumers and the Shared Python extension then have
     # one static library to link and no Validator DLL to locate at runtime.
-    add_library(gyldan_validator STATIC src/validator.cpp src/primitives.cpp
+    add_library(gyldan_validator STATIC ${validator_sources}
         $<TARGET_OBJECTS:re2> $<TARGET_OBJECTS:utf8proc>)
     find_package(Threads REQUIRED)
     target_link_libraries(gyldan_validator PRIVATE Threads::Threads
-        $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
+        ${validator_json})
     target_include_directories(gyldan_validator PRIVATE
         $<TARGET_PROPERTY:re2,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:utf8proc,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(gyldan_validator PRIVATE UTF8PROC_STATIC
         PUBLIC GYLDAN_VALIDATOR_STATIC)
 else()
-    add_library(gyldan_validator SHARED src/validator.cpp src/primitives.cpp)
+    add_library(gyldan_validator SHARED ${validator_sources})
     target_compile_definitions(gyldan_validator PRIVATE GYLDAN_VALIDATOR_BUILDING)
-    target_link_libraries(gyldan_validator PRIVATE re2::re2 utf8proc nlohmann_json::nlohmann_json)
+    target_link_libraries(gyldan_validator PRIVATE re2::re2 utf8proc ${validator_json})
 endif()
 add_library(gyldan::validator ALIAS gyldan_validator)
 set_target_properties(gyldan_validator PROPERTIES

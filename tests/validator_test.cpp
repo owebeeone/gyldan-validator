@@ -77,7 +77,7 @@ void conformance(const Json &fixtures) {
         const auto label = test.at("name").get<std::string>();
         const auto &json = test.at("rule");
         const auto rule = Rule::from_json(json.dump());
-        require(Json::parse(rule.to_json()) == json, label + ": JSON round trip");
+        require(rule.to_json() == json.dump(), label + ": stable JSON round trip");
         const auto &fields = test.at("fields");
         const auto find = [&](std::string_view id) -> std::optional<Value> {
             const auto member = fields.find(id);
@@ -97,6 +97,40 @@ void conformance(const Json &fixtures) {
         }
         require(refused, label + ": codec accepted invalid rule");
     }
+}
+
+void codec_boundaries() {
+    std::string text;
+    for (char control = 0; control < ' '; ++control) {
+        text += control;
+    }
+    text += "\"\\/\x7f\xc3\xa9\xf0\x9f\x98\x80";
+    const auto rule = Rule::compare(Comparison::eq, Self{}, Value{text});
+    const Json expected = {
+        {"left", {{"kind", "$self"}}},
+        {"op", "eq"},
+        {"right", {{"kind", "literal"}, {"type", "text"}, {"data", text}}},
+    };
+    require(rule.to_json() == expected.dump(), "escaping and UTF-8 match the wire format");
+    require(Rule::from_json(rule.to_json()).evaluate(text) == Result::pass,
+            "escaped text survives parsing");
+
+    const auto rejected = [](std::string_view text, ErrorCode expected) {
+        try {
+            static_cast<void>(Rule::from_json(text));
+        } catch (const InvalidRule &error) {
+            return error.code() == expected;
+        }
+        return false;
+    };
+    require(rejected(R"({"op":"all_of","\u006fp":"any_of","rules":[]})", ErrorCode::malformed_json),
+            "escaped duplicate keys are rejected");
+    require(rejected(R"({"unknown":)" + std::string(100000, '9') + "}", ErrorCode::malformed_json),
+            "raw number in an unknown member is rejected");
+    require(rejected(std::string(140, '[') + std::string(140, ']'), ErrorCode::limit_exceeded),
+            "JSON nesting limit");
+    require(rejected(std::string(1024 * 1024 + 1, ' '), ErrorCode::limit_exceeded),
+            "JSON byte limit");
 }
 
 void typed_api() {
@@ -154,6 +188,7 @@ int main(int argc, const char **argv) {
         std::ifstream input(argv[1], std::ios::binary);
         require(input.good(), "open conformance fixtures");
         conformance(Json::parse(input));
+        codec_boundaries();
         typed_api();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

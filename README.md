@@ -19,9 +19,12 @@ cmake --workflow --preset release
 ```
 
 CMake builds `gyldan::validator`. The installed package is
-`gyldan-validator`. CMake fetches pinned RE2, utf8proc and nlohmann/json
-sources when it configures. The two evaluators run the same JSON conformance
-cases. Tests also configure, build and run a separate installed C++ consumer.
+`gyldan-validator`. C++ builds use `gyldan-json` from an existing target, the
+workspace (or `GYLDAN_DEPENDENCY_ROOT`), or an installed CMake package.
+CMake fetches pinned RE2 and utf8proc. The C++ conformance tests also use
+nlohmann/json to read the fixtures and verify emitted JSON. The two evaluators
+run the same conformance cases. Tests also build and run a separate installed
+C++ consumer.
 On Linux and macOS the `sanitize` workflow runs the C++ conformance suite
 with AddressSanitizer and UndefinedBehaviorSanitizer. Debug and Release
 include the Python and installed-consumer tests.

@@ -12,7 +12,7 @@
 #include <set>
 #include <utility>
 
-#include <nlohmann/json.hpp>
+#include <gyldan/json/json.h>
 
 namespace gyldan::validator {
 namespace detail {
@@ -68,7 +68,6 @@ struct Node {
 
 namespace {
 using namespace detail;
-using Json = nlohmann::json;
 using Order = std::strong_ordering;
 constexpr std::size_t max_json_bytes = 1024 * 1024;
 constexpr std::size_t max_nodes = 4096;
@@ -448,15 +447,19 @@ void collect_fields(const Node &node, std::set<std::string> &ids) {
         node.expression);
 }
 
-Json literal_json(const Value &value) {
-    Json out = {{"kind", "literal"}};
-    std::visit(
+void write_literal(std::string &out, const Value &value) {
+    out += '{';
+    const auto quoted_data = [&](std::string_view type, std::string_view text) {
+        out += R"("data":)";
+        out += json::quote_string(text);
+        out += ',';
+        return type;
+    };
+    const auto type = std::visit(
         Overloaded{
-            [&](const std::string &text) { out.update({{"type", "text"}, {"data", text}}); },
-            [&](std::int64_t number) {
-                out.update({{"type", "integer"}, {"data", std::to_string(number)}});
-            },
-            [&](const BigInteger &big) { out.update({{"type", "bigint"}, {"data", big.decimal}}); },
+            [&](const std::string &text) { return quoted_data("text", text); },
+            [&](std::int64_t number) { return quoted_data("integer", std::to_string(number)); },
+            [&](const BigInteger &big) { return quoted_data("bigint", big.decimal); },
             [&](double real) {
                 constexpr std::string_view digits = "0123456789abcdef";
                 auto bits = std::bit_cast<std::uint64_t>(real);
@@ -465,121 +468,163 @@ Json literal_json(const Value &value) {
                     *part = digits[bits & 15];
                     bits >>= 4;
                 }
-                out.update({{"type", "real"}, {"data", std::move(hex)}});
+                return quoted_data("real", hex);
             },
-            [&](bool flag) { out.update({{"type", "boolean"}, {"data", flag}}); },
-            [&](Null) { out["type"] = "null"; },
-            [&](const Reference &ref) {
-                out.update({{"type", "reference"},
-                            {"data", ref.target ? Json(*ref.target) : Json(nullptr)}});
+            [&](bool flag) -> std::string_view {
+                out += flag ? R"("data":true,)" : R"("data":false,)";
+                return "boolean";
+            },
+            [](Null) -> std::string_view { return "null"; },
+            [&](const Reference &ref) -> std::string_view {
+                if (ref.target) {
+                    return quoted_data("reference", *ref.target);
+                }
+                out += R"("data":null,)";
+                return "reference";
             }},
         value);
-    return out;
+    out += R"("kind":"literal","type":)";
+    out += json::quote_string(type);
+    out += '}';
 }
 
-Json operand_json(const Operand &operand) {
-    return std::visit(Overloaded{[](Self) { return Json{{"kind", "$self"}}; },
-                                 [](const Field &field) {
-                                     return Json{{"kind", "field"},
-                                                 {"property_id", field.property_id}};
-                                 },
-                                 [](const Value &value) { return literal_json(value); }},
-                      operand);
+void write_operand(std::string &out, const Operand &operand) {
+    std::visit(Overloaded{[&](Self) { out += R"({"kind":"$self"})"; },
+                          [&](const Field &field) {
+                              out += R"({"kind":"field","property_id":)";
+                              out += json::quote_string(field.property_id);
+                              out += '}';
+                          },
+                          [&](const Value &value) { write_literal(out, value); }},
+               operand);
 }
 
-Json rule_json(const Node &node) {
-    return std::visit(Overloaded{[](const Compare &rule) {
-                                     return Json{{"op", operation_name(rule.operation)},
-                                                 {"left", operand_json(rule.left)},
-                                                 {"right", operand_json(rule.right)}};
-                                 },
-                                 [](const Identifier &rule) {
-                                     return Json{{"op", "is_identifier"},
-                                                 {"operand", operand_json(rule.operand)}};
-                                 },
-                                 [](const Pattern &rule) {
-                                     return Json{{"op", "matches_regex"},
-                                                 {"operand", operand_json(rule.operand)},
-                                                 {"pattern", rule.pattern}};
-                                 },
-                                 [](const Membership &rule) {
-                                     auto choices = Json::array();
-                                     for (const Value &choice : rule.choices) {
-                                         choices.push_back(literal_json(choice));
-                                     }
-                                     return Json{{"op", rule.excluded ? "not_in" : "in"},
-                                                 {"operand", operand_json(rule.operand)},
-                                                 {"choices", std::move(choices)}};
-                                 },
-                                 [](const Combination &rule) {
-                                     auto children = Json::array();
-                                     for (const Rule &child : rule.children) {
-                                         children.push_back(rule_json(Node::get(child)));
-                                     }
-                                     return Json{{"op", rule.all ? "all_of" : "any_of"},
-                                                 {"rules", std::move(children)}};
-                                 },
-                                 [](const Negation &rule) {
-                                     return Json{{"op", "not"},
-                                                 {"rule", rule_json(Node::get(rule.child))}};
-                                 }},
-                      node.expression);
+template <class Item, class Write>
+void write_array(std::string &out, const std::vector<Item> &items, Write write) {
+    out += '[';
+    std::string_view separator;
+    for (const auto &item : items) {
+        out += separator;
+        write(out, item);
+        separator = ",";
+    }
+    out += ']';
 }
 
-void require_members(const Json &object, std::initializer_list<std::string_view> keys) {
-    if (!object.is_object() || object.size() != keys.size() ||
-        !std::ranges::all_of(keys, [&](auto key) { return object.contains(key); })) {
+// Keep the established compact spelling and sorted object keys.
+void write_rule(std::string &out, const Node &node) {
+    out += '{';
+    std::visit(
+        Overloaded{[&](const Compare &rule) {
+                       out += R"("left":)";
+                       write_operand(out, rule.left);
+                       out += R"(,"op":)";
+                       out += json::quote_string(operation_name(rule.operation));
+                       out += R"(,"right":)";
+                       write_operand(out, rule.right);
+                   },
+                   [&](const Identifier &rule) {
+                       out += R"("op":"is_identifier","operand":)";
+                       write_operand(out, rule.operand);
+                   },
+                   [&](const Pattern &rule) {
+                       out += R"("op":"matches_regex","operand":)";
+                       write_operand(out, rule.operand);
+                       out += R"(,"pattern":)";
+                       out += json::quote_string(rule.pattern);
+                   },
+                   [&](const Membership &rule) {
+                       out += R"("choices":)";
+                       write_array(out, rule.choices, write_literal);
+                       out += rule.excluded ? R"(,"op":"not_in","operand":)"
+                                            : R"(,"op":"in","operand":)";
+                       write_operand(out, rule.operand);
+                   },
+                   [&](const Combination &rule) {
+                       out += rule.all ? R"("op":"all_of","rules":)" : R"("op":"any_of","rules":)";
+                       write_array(out, rule.children, [](std::string &target, const Rule &child) {
+                           write_rule(target, Node::get(child));
+                       });
+                   },
+                   [&](const Negation &rule) {
+                       out += R"("op":"not","rule":)";
+                       write_rule(out, Node::get(rule.child));
+                   }},
+        node.expression);
+    out += '}';
+}
+
+json::Object rule_object(json::Value value) {
+    if (value.kind() != json::Kind::object) {
+        invalid("expected a rule object");
+    }
+    return value.as_object();
+}
+
+void require_members(json::Object object, std::initializer_list<std::string_view> keys) {
+    if (base::NumberAccess::raw(object.size()) != keys.size() ||
+        !std::ranges::all_of(keys, [&](auto key) { return object.find(key).has_value(); })) {
         invalid("rule object has incorrect members");
     }
 }
 
-const std::string &text_at(const Json &object, std::string_view key) {
-    if (!object.is_object() || !object.contains(key) || !object.at(std::string(key)).is_string()) {
+std::string_view text_at(json::Object object, std::string_view key) {
+    const auto value = object.find(key);
+    if (!value || value->kind() != json::Kind::string) {
         invalid("expected a string member: " + std::string(key));
     }
-    return object.at(std::string(key)).get_ref<const std::string &>();
+    return value->as_string();
 }
 
-const Json &array_at(const Json &object, const char *key) {
-    const auto &array = object.at(key);
-    if (!array.is_array()) {
+json::Value member_at(json::Object object, std::string_view key) {
+    const auto value = object.find(key);
+    if (!value) {
+        invalid("missing rule member: " + std::string(key));
+    }
+    return *value;
+}
+
+json::Array array_at(json::Object object, std::string_view key) {
+    const auto value = member_at(object, key);
+    if (value.kind() != json::Kind::array) {
         invalid("expected a rule array");
     }
-    if (array.size() > max_nodes) {
+    const auto array = value.as_array();
+    if (base::NumberAccess::raw(array.size()) > max_nodes) {
         limit();
     }
     return array;
 }
 
-Value parse_literal(const Json &object) {
+Value parse_literal(json::Object object) {
     if (text_at(object, "kind") != "literal") {
         invalid("expected a literal operand");
     }
-    const auto &type = text_at(object, "type");
+    const auto type = text_at(object, "type");
     if (type == "null") {
         require_members(object, {"kind", "type"});
         return Null{};
     }
     require_members(object, {"kind", "type", "data"});
-    const auto &data = object.at("data");
-    if (type == "boolean" && data.is_boolean()) {
-        return data.get<bool>();
+    const auto data = member_at(object, "data");
+    if (type == "boolean" && data.kind() == json::Kind::boolean) {
+        return data.as_bool();
     }
-    if (type == "reference" && data.is_null()) {
+    if (type == "reference" && data.kind() == json::Kind::null) {
         return Reference{std::nullopt};
     }
-    if (!data.is_string()) {
+    if (data.kind() != json::Kind::string) {
         invalid_literal();
     }
-    const auto &text = data.get_ref<const std::string &>();
+    const auto text = data.as_string();
     if (type == "text") {
-        return text;
+        return std::string(text);
     }
     if (type == "reference" && canonical_uuid(text)) {
-        return Reference{text};
+        return Reference{std::string(text)};
     }
     if (type == "bigint" && decimal_integer(text)) {
-        return BigInteger{text};
+        return BigInteger{std::string(text)};
     }
     if (type == "integer" && decimal_integer(text)) {
         std::int64_t number = 0;
@@ -601,15 +646,16 @@ Value parse_literal(const Json &object) {
     invalid_literal();
 }
 
-Operand parse_operand(const Json &object) {
-    const auto &kind = text_at(object, "kind");
+Operand parse_operand(json::Value value) {
+    const auto object = rule_object(value);
+    const auto kind = text_at(object, "kind");
     if (kind == "$self") {
         require_members(object, {"kind"});
         return Self{};
     }
     if (kind == "field") {
         require_members(object, {"kind", "property_id"});
-        return Field{text_at(object, "property_id")};
+        return Field{std::string(text_at(object, "property_id"))};
     }
     return parse_literal(object);
 }
@@ -619,42 +665,45 @@ struct ParseBudget {
     std::size_t patterns = 0;
 };
 
-Rule parse_rule(const Json &object, std::size_t depth, ParseBudget &budget) {
+Rule parse_rule(json::Value value, std::size_t depth, ParseBudget &budget) {
     if (depth > max_depth || ++budget.nodes > max_nodes) {
         limit();
     }
-    const auto &operation = text_at(object, "op");
+    const auto object = rule_object(value);
+    const auto operation = text_at(object, "op");
     const auto comparison = std::ranges::find(comparison_names, operation);
     if (comparison != comparison_names.end()) {
         require_members(object, {"op", "left", "right"});
         return Rule::compare(static_cast<Comparison>(comparison - comparison_names.begin()),
-                             parse_operand(object.at("left")), parse_operand(object.at("right")));
+                             parse_operand(member_at(object, "left")),
+                             parse_operand(member_at(object, "right")));
     }
     if (operation == "is_identifier") {
         require_members(object, {"op", "operand"});
-        return Rule::is_identifier(parse_operand(object.at("operand")));
+        return Rule::is_identifier(parse_operand(member_at(object, "operand")));
     }
     if (operation == "matches_regex") {
         require_members(object, {"op", "operand", "pattern"});
         if (++budget.patterns > max_patterns) {
             limit();
         }
-        return Rule::matches_regex(parse_operand(object.at("operand")), text_at(object, "pattern"));
+        return Rule::matches_regex(parse_operand(member_at(object, "operand")),
+                                   std::string(text_at(object, "pattern")));
     }
     if (operation == "in" || operation == "not_in") {
         require_members(object, {"op", "operand", "choices"});
         std::vector<Value> choices;
-        for (const auto &choice : array_at(object, "choices")) {
-            choices.push_back(parse_literal(choice));
+        for (const auto choice : array_at(object, "choices")) {
+            choices.push_back(parse_literal(rule_object(choice)));
         }
-        auto operand = parse_operand(object.at("operand"));
+        auto operand = parse_operand(member_at(object, "operand"));
         return operation == "in" ? Rule::in(std::move(operand), std::move(choices))
                                  : Rule::not_in(std::move(operand), std::move(choices));
     }
     if (operation == "all_of" || operation == "any_of") {
         require_members(object, {"op", "rules"});
         std::vector<Rule> children;
-        for (const auto &child : array_at(object, "rules")) {
+        for (const auto child : array_at(object, "rules")) {
             children.push_back(parse_rule(child, depth + 1, budget));
         }
         return operation == "all_of" ? Rule::all_of(std::move(children))
@@ -662,7 +711,7 @@ Rule parse_rule(const Json &object, std::size_t depth, ParseBudget &budget) {
     }
     if (operation == "not") {
         require_members(object, {"op", "rule"});
-        return Rule::negate(parse_rule(object.at("rule"), depth + 1, budget));
+        return Rule::negate(parse_rule(member_at(object, "rule"), depth + 1, budget));
     }
     invalid("unknown validator operation");
 }
@@ -688,13 +737,6 @@ std::shared_ptr<const Node> combination(std::vector<Rule> children, bool all) {
 }
 
 } // namespace
-
-InvalidRule::InvalidRule(ErrorCode code, std::string message)
-    : std::runtime_error(std::move(message)), code_(code) {}
-
-ErrorCode InvalidRule::code() const noexcept {
-    return code_;
-}
 
 Rule::Rule(std::shared_ptr<const Node> node) : node_(std::move(node)) {}
 
@@ -741,46 +783,31 @@ Rule Rule::negate(Rule rule) {
     return Rule(std::make_shared<const Node>(std::move(node)));
 }
 
-Rule Rule::from_json(std::string_view json) {
-    if (json.size() > max_json_bytes) {
+Rule Rule::from_json(std::string_view text) {
+    if (text.size() > max_json_bytes) {
         limit();
     }
-    if (json.starts_with("\xef\xbb\xbf") || json.find('\0') != std::string_view::npos ||
-        !valid_utf8(json)) {
-        throw InvalidRule(ErrorCode::malformed_json, "validator JSON must be UTF-8 without BOM");
-    }
-    std::vector<std::set<std::string>> object_keys;
-    const auto inspect = [&](int depth, Json::parse_event_t event, Json &value) {
-        if (depth > static_cast<int>(max_depth * 2 + 4)) {
+    try {
+        const auto document = json::Document::parse(
+            text, {.max_depth = json::NestingDepth::levels(max_depth * 2 + 4),
+                   .allow_numbers = false});
+        ParseBudget budget;
+        return parse_rule(document.root(), 1, budget);
+    } catch (const json::ParseError &error) {
+        if (error.fault() == json::SyntaxFault::nesting_too_deep) {
             limit();
         }
-        if (event == Json::parse_event_t::object_start) {
-            object_keys.emplace_back();
-        } else if (event == Json::parse_event_t::object_end) {
-            object_keys.pop_back();
-        } else if (event == Json::parse_event_t::key &&
-                   !object_keys.back().insert(value.get_ref<const std::string &>()).second) {
-            throw InvalidRule(ErrorCode::malformed_json, "duplicate JSON object key");
-        } else if (event == Json::parse_event_t::value && value.is_number()) {
-            throw InvalidRule(ErrorCode::malformed_json, "validator JSON has no untyped numbers");
-        }
-        return true;
-    };
-    try {
-        auto tree = Json::parse(json.begin(), json.end(), inspect);
-        ParseBudget budget;
-        return parse_rule(tree, 1, budget);
-    } catch (const Json::exception &error) {
         throw InvalidRule(ErrorCode::malformed_json, error.what());
     }
 }
 
 std::string Rule::to_json() const {
-    auto json = rule_json(Node::get(*this)).dump();
-    if (json.size() > max_json_bytes) {
+    std::string text;
+    write_rule(text, Node::get(*this));
+    if (text.size() > max_json_bytes) {
         limit();
     }
-    return json;
+    return text;
 }
 
 std::vector<std::string> Rule::fields() const {

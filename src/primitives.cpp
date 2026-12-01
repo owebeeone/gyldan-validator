@@ -7,9 +7,21 @@
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 #include <re2/re2.h>
 #include <utf8proc.h>
+
+namespace gyldan::validator {
+
+InvalidRule::InvalidRule(ErrorCode code, std::string message)
+    : std::runtime_error(std::move(message)), code_(code) {}
+
+ErrorCode InvalidRule::code() const noexcept {
+    return code_;
+}
+
+} // namespace gyldan::validator
 
 namespace gyldan::validator::detail {
 namespace {
