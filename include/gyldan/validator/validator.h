@@ -38,7 +38,9 @@ struct Reference {
     friend bool operator==(const Reference &, const Reference &) = default;
 };
 
-using Value = std::variant<std::string, std::int64_t, BigInteger, double, bool, Null, Reference>;
+using Bytes = std::vector<std::uint8_t>;
+using Value = std::variant<std::string, std::int64_t, BigInteger, double, bool, Null, Reference,
+                           Bytes>;
 
 struct Self {};
 
@@ -50,7 +52,7 @@ using Operand = std::variant<Self, Field, Value>;
 
 enum class Comparison { eq, ne, lt, le, gt, ge };
 enum class Result { fail, pass, indeterminate };
-enum class Domain { text, integer, bigint, real, number, boolean, null, reference, any };
+enum class Domain { text, integer, bigint, real, number, boolean, null, reference, any, bytes };
 enum class ErrorCode {
     malformed_json,
     invalid_rule,
@@ -82,6 +84,8 @@ class GYLDAN_VALIDATOR_API Rule {
     static Rule compare(Comparison comparison, Operand left, Operand right);
     static Rule is_identifier(Operand operand);
     static Rule matches_regex(Operand operand, std::string pattern);
+    static Rule byte_length(Operand operand, std::optional<std::uint64_t> minimum = {},
+                            std::optional<std::uint64_t> maximum = {});
     static Rule in(Operand operand, std::vector<Value> choices);
     static Rule not_in(Operand operand, std::vector<Value> choices);
     static Rule all_of(std::vector<Rule> rules);

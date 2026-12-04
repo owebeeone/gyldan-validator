@@ -33,6 +33,12 @@ struct Pattern {
     std::shared_ptr<const Regex> regex;
 };
 
+struct ByteLength {
+    Operand operand;
+    std::optional<std::uint64_t> minimum;
+    std::optional<std::uint64_t> maximum;
+};
+
 struct Membership {
     Operand operand;
     std::vector<Value> choices;
@@ -48,7 +54,8 @@ struct Negation {
     Rule child;
 };
 
-using Expression = std::variant<Compare, Identifier, Pattern, Membership, Combination, Negation>;
+using Expression =
+    std::variant<Compare, Identifier, Pattern, ByteLength, Membership, Combination, Negation>;
 
 struct Node {
     Expression expression;
@@ -129,13 +136,13 @@ bool valid_value(const Value &value) {
         Overloaded{[](const std::string &text) { return valid_utf8(text); },
                    [](const BigInteger &number) { return decimal_integer(number.decimal); },
                    [](const Reference &ref) { return !ref.target || canonical_uuid(*ref.target); },
-                   [](auto) { return true; }},
+                   [](const auto &) { return true; }},
         value);
 }
 
 void check_literal(const Value &value) {
     const auto *real = std::get_if<double>(&value);
-    if (!valid_value(value) || (real && std::isnan(*real))) {
+    if (!valid_value(value) || (real && std::isnan(*real)) || std::holds_alternative<Bytes>(value)) {
         invalid_literal();
     }
 }
@@ -172,7 +179,7 @@ void count_child(Node &parent, const Rule &child) {
 
 Domain domain(const Value &value) {
     constexpr std::array kinds{Domain::text,    Domain::integer, Domain::bigint,   Domain::real,
-                               Domain::boolean, Domain::null,    Domain::reference};
+                               Domain::boolean, Domain::null,    Domain::reference, Domain::bytes};
     return kinds.at(value.index());
 }
 
@@ -184,7 +191,8 @@ bool numeric(Domain type) {
 bool compatible(Domain left, Domain right, bool ordered) {
     if (left == Domain::any || right == Domain::any) {
         const auto known = left == Domain::any ? right : left;
-        return !ordered || (known != Domain::null && known != Domain::reference);
+        return !ordered ||
+               (known != Domain::null && known != Domain::reference && known != Domain::bytes);
     }
     if (numeric(left) && numeric(right)) {
         return true;
@@ -363,6 +371,19 @@ Result evaluate(const Node &node, const Value &self, const ReadField &read_field
                 const auto *text = value ? std::get_if<std::string>(&*value) : nullptr;
                 return text ? result(full_match(*rule.regex, *text)) : Result::indeterminate;
             },
+            [&](const ByteLength &rule) {
+                const auto check = [&](const Value &value) {
+                    const auto *bytes = std::get_if<Bytes>(&value);
+                    return bytes ? result((!rule.minimum || bytes->size() >= *rule.minimum) &&
+                                          (!rule.maximum || bytes->size() <= *rule.maximum))
+                                 : Result::indeterminate;
+                };
+                if (std::holds_alternative<Self>(rule.operand)) {
+                    return check(self);
+                }
+                const auto value = read(rule.operand);
+                return value ? check(*value) : Result::indeterminate;
+            },
             [&](const Membership &rule) {
                 const auto value = read(rule.operand);
                 if (!value) {
@@ -399,18 +420,25 @@ Result evaluate(const Node &node, const Value &self, const ReadField &read_field
 
 void check_types(const Node &node, Domain self, const FieldDomain &fields) {
     const auto type = [&](const Operand &operand) { return operand_domain(operand, self, fields); };
-    const auto require_text = [&](const Operand &operand) {
+    const auto require_domain = [&](const Operand &operand, Domain required, const char *detail) {
         const auto known = type(operand);
-        if (known != Domain::text && known != Domain::any) {
-            throw InvalidRule(ErrorCode::incompatible_types, "validator requires text");
+        if (known != required && known != Domain::any) {
+            throw InvalidRule(ErrorCode::incompatible_types, detail);
         }
     };
     std::visit(Overloaded{[&](const Compare &rule) {
                               require_comparable(type(rule.left), type(rule.right),
                                                  ordering(rule.operation));
                           },
-                          [&](const Identifier &rule) { require_text(rule.operand); },
-                          [&](const Pattern &rule) { require_text(rule.operand); },
+                          [&](const Identifier &rule) {
+                              require_domain(rule.operand, Domain::text, "validator requires text");
+                          },
+                          [&](const Pattern &rule) {
+                              require_domain(rule.operand, Domain::text, "validator requires text");
+                          },
+                          [&](const ByteLength &rule) {
+                              require_domain(rule.operand, Domain::bytes, "validator requires bytes");
+                          },
                           [&](const Membership &rule) {
                               const auto value = type(rule.operand);
                               for (const auto &choice : rule.choices) {
@@ -481,7 +509,8 @@ void write_literal(std::string &out, const Value &value) {
                 }
                 out += R"("data":null,)";
                 return "reference";
-            }},
+            },
+            [](const Bytes &) -> std::string_view { invalid_literal(); }},
         value);
     out += R"("kind":"literal","type":)";
     out += json::quote_string(type);
@@ -532,6 +561,20 @@ void write_rule(std::string &out, const Node &node) {
                        write_operand(out, rule.operand);
                        out += R"(,"pattern":)";
                        out += json::quote_string(rule.pattern);
+                   },
+                   [&](const ByteLength &rule) {
+                       if (rule.maximum) {
+                           out += R"("max":)";
+                           out += json::quote_string(std::to_string(*rule.maximum));
+                           out += ',';
+                       }
+                       if (rule.minimum) {
+                           out += R"("min":)";
+                           out += json::quote_string(std::to_string(*rule.minimum));
+                           out += ',';
+                       }
+                       out += R"("op":"byte_length","operand":)";
+                       write_operand(out, rule.operand);
                    },
                    [&](const Membership &rule) {
                        out += R"("choices":)";
@@ -594,6 +637,19 @@ json::Array array_at(json::Object object, std::string_view key) {
         limit();
     }
     return array;
+}
+
+std::optional<std::uint64_t> byte_length_bound(json::Object object, std::string_view key) {
+    if (!object.find(key)) {
+        return {};
+    }
+    const auto text = text_at(object, key);
+    std::uint64_t bound = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), bound);
+    if (error != std::errc{} || end != text.data() + text.size() || !decimal_integer(text)) {
+        invalid("invalid byte length bound");
+    }
+    return bound;
 }
 
 Value parse_literal(json::Object object) {
@@ -690,6 +746,15 @@ Rule parse_rule(json::Value value, std::size_t depth, ParseBudget &budget) {
         return Rule::matches_regex(parse_operand(member_at(object, "operand")),
                                    std::string(text_at(object, "pattern")));
     }
+    if (operation == "byte_length") {
+        const auto minimum = byte_length_bound(object, "min");
+        const auto maximum = byte_length_bound(object, "max");
+        const std::size_t members = 2 + minimum.has_value() + maximum.has_value();
+        if (base::NumberAccess::raw(object.size()) != members) {
+            invalid("rule object has incorrect members");
+        }
+        return Rule::byte_length(parse_operand(member_at(object, "operand")), minimum, maximum);
+    }
     if (operation == "in" || operation == "not_in") {
         require_members(object, {"op", "operand", "choices"});
         std::vector<Value> choices;
@@ -759,6 +824,15 @@ Rule Rule::matches_regex(Operand operand, std::string pattern) {
     return Rule(std::make_shared<const Node>(
         Node{.expression = Pattern{std::move(operand), std::move(pattern), std::move(regex)},
              .patterns = 1}));
+}
+
+Rule Rule::byte_length(Operand operand, std::optional<std::uint64_t> minimum,
+                       std::optional<std::uint64_t> maximum) {
+    check_operand(operand);
+    if ((!minimum && !maximum) || (minimum && maximum && *minimum > *maximum)) {
+        invalid("byte length requires one or two ordered bounds");
+    }
+    return Rule(std::make_shared<const Node>(Node{ByteLength{std::move(operand), minimum, maximum}}));
 }
 
 Rule Rule::in(Operand operand, std::vector<Value> choices) {

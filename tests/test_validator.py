@@ -21,6 +21,8 @@ def fixture_value(node):
         return BigInteger(data)
     if kind == "reference":
         return Reference(data)
+    if kind == "bytes":
+        return bytes(data)
     if kind == "real":
         return struct.unpack(">d", bytes.fromhex(data))[0]
     return data
@@ -71,6 +73,18 @@ class ValidatorTest(unittest.TestCase):
         with self.assertRaises(InvalidRule) as error:
             rule.check_types(Domain.NUMBER)
         self.assertEqual(error.exception.code, "incompatible_types")
+
+    def test_byte_length_builder_types(self):
+        rule = value.byte_length(min=0, max=2)
+        rule.check_types(Domain.BYTES)
+        for incompatible, domain in ((rule, Domain.TEXT), (value.matches_regex(".*"), Domain.BYTES)):
+            with self.assertRaises(InvalidRule) as error:
+                incompatible.check_types(domain)
+            self.assertEqual(error.exception.code, "incompatible_types")
+        for bounds in ({}, {"min": -1}, {"max": True}, {"min": 3, "max": 2}):
+            with self.assertRaises(InvalidRule) as error:
+                value.byte_length(**bounds)
+            self.assertEqual(error.exception.code, "invalid_rule")
 
     def test_depth_limit(self):
         deep = Rule.all_of()

@@ -40,6 +40,7 @@ class Domain(Enum):
     NULL = "null"
     REFERENCE = "reference"
     ANY = "any"
+    BYTES = "bytes"
 
 
 class Result(Enum):
@@ -127,7 +128,7 @@ def _typed_value(value, *, literal_operand=False):
         return value
     if kind is str and _valid_text(value):
         return value
-    if value is None or kind in (BigInteger, Reference):
+    if value is None or kind in (BigInteger, Reference) or (kind is bytes and not literal_operand):
         return value
     _invalid_literal()
 
@@ -173,6 +174,15 @@ class Operand:
         if not _valid_text(pattern):
             raise InvalidRule("invalid_pattern", "regex pattern must be UTF-8 text")
         return Rule("matches_regex", (self, pattern, _compile_regex(pattern)), _patterns=1)
+
+    def byte_length(self, *, min=None, max=None):
+        """Require a byte count within the supplied inclusive bounds."""
+        for bound in (min, max):
+            if bound is not None and (type(bound) is not int or not 0 <= bound < 1 << 64):
+                _invalid("byte length bounds must be unsigned 64-bit integers")
+        if (min is None and max is None) or (min is not None and max is not None and min > max):
+            _invalid("byte length requires one or two ordered bounds")
+        return Rule("byte_length", (self, min, max))
 
     def in_(self, choices):
         return self._membership("in", choices)
@@ -380,7 +390,7 @@ def _check_json_depth(document):
 _DOMAINS = {
     str: Domain.TEXT, int: Domain.INTEGER, BigInteger: Domain.BIGINT,
     float: Domain.REAL, bool: Domain.BOOLEAN, type(None): Domain.NULL,
-    Reference: Domain.REFERENCE,
+    Reference: Domain.REFERENCE, bytes: Domain.BYTES,
 }
 _NUMERIC = frozenset((Domain.INTEGER, Domain.BIGINT, Domain.REAL, Domain.NUMBER))
 
@@ -392,7 +402,7 @@ def _domain_of(value):
 def _compatible(left, right, ordered):
     if left is Domain.ANY or right is Domain.ANY:
         known = right if left is Domain.ANY else left
-        return not ordered or known not in (Domain.NULL, Domain.REFERENCE)
+        return not ordered or known not in (Domain.NULL, Domain.REFERENCE, Domain.BYTES)
     if left in _NUMERIC and right in _NUMERIC:
         return True
     return left is right and (not ordered or left in (Domain.TEXT, Domain.BOOLEAN))
@@ -418,6 +428,8 @@ def _check_types(rule, self_domain, field_domain):
         require(_compatible(domain(parts[0]), domain(parts[1]), op not in ("eq", "ne")))
     elif op in ("is_identifier", "matches_regex"):
         require(domain(parts[0]) in (Domain.TEXT, Domain.ANY))
+    elif op == "byte_length":
+        require(domain(parts[0]) in (Domain.BYTES, Domain.ANY))
     elif op in ("in", "not_in"):
         subject = domain(parts[0])
         for choice in parts[1]:
@@ -507,6 +519,14 @@ def _evaluate(rule, self_value, read_field):
         if type(subject) is not str:
             return Result.INDETERMINATE
         return _result(identifier(subject) if op == "is_identifier" else parts[2].full_match(subject))
+    if op == "byte_length":
+        operand, minimum, maximum = parts
+        subject = read(operand)
+        if type(subject) is not bytes:
+            return Result.INDETERMINATE
+        length = len(subject)
+        return _result((minimum is None or minimum <= length) and
+                       (maximum is None or length <= maximum))
     if op == "not":
         return _invert(_evaluate(parts[0], self_value, read_field))
     if op in ("in", "not_in"):
@@ -542,6 +562,8 @@ def _dump_literal(data):
         data = struct.pack(">d", data).hex()
     elif kind is Domain.REFERENCE:
         data = data.target
+    elif kind is Domain.BYTES:
+        _invalid_literal()
     out["data"] = data
     return out
 
@@ -567,6 +589,13 @@ def _dump_rule(rule):
             out["pattern"] = parts[1]
         elif op in ("in", "not_in"):
             out["choices"] = [_dump_literal(choice) for choice in parts[1]]
+    elif op == "byte_length":
+        operand, minimum, maximum = parts
+        out["operand"] = _dump_operand(operand)
+        if minimum is not None:
+            out["min"] = str(minimum)
+        if maximum is not None:
+            out["max"] = str(maximum)
     elif op == "not":
         out["rule"] = _dump_rule(parts[0])
     else:
@@ -636,6 +665,15 @@ def _parse_operand(node):
     return literal(_parse_literal(node))
 
 
+def _parse_byte_length_bound(node, key):
+    if key not in node:
+        return None
+    bound = _string(node, key)
+    if len(bound) > 20 or not _decimal(bound) or bound.startswith("-"):
+        _invalid("invalid byte length bound")
+    return int(bound)
+
+
 @dataclass
 class _ParseBudget:
     nodes: int = 0
@@ -659,6 +697,12 @@ def _parse_rule(node, depth, budget):
         if budget.patterns > _MAX_PATTERNS:
             _limit()
         return _parse_operand(node["operand"]).matches_regex(_string(node, "pattern"))
+    if op == "byte_length":
+        if "operand" not in node or node.keys() - {"op", "operand", "min", "max"}:
+            _invalid("rule object has incorrect members")
+        return _parse_operand(node["operand"]).byte_length(
+            min=_parse_byte_length_bound(node, "min"), max=_parse_byte_length_bound(node, "max"),
+        )
     if op in ("in", "not_in"):
         _members(node, "op", "operand", "choices")
         choices = [_parse_literal(choice) for choice in _array(node, "choices")]

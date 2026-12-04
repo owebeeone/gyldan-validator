@@ -26,6 +26,9 @@ Value fixture_value(const Json &node) {
     if (kind == "text") {
         return data.get<std::string>();
     }
+    if (kind == "bytes") {
+        return data.get<Bytes>();
+    }
     if (kind == "boolean") {
         return data.get<bool>();
     }
@@ -151,6 +154,16 @@ void typed_api() {
         rejected = error.code() == ErrorCode::incompatible_types;
     }
     require(rejected, "installation checks all children");
+    const auto byte_count = Rule::byte_length(Self{}, 0, 2);
+    byte_count.check_types(Domain::bytes);
+    require(byte_count.evaluate(Bytes{0, 255}) == Result::pass, "byte length includes both bounds");
+    rejected = false;
+    try {
+        Rule::matches_regex(Self{}, ".*").check_types(Domain::bytes);
+    } catch (const InvalidRule &error) {
+        rejected = error.code() == ErrorCode::incompatible_types;
+    }
+    require(rejected, "regex is unavailable for bytes");
     auto deep = Rule::all_of({});
     for (int i = 0; i < 63; ++i) {
         deep = Rule::negate(std::move(deep));
